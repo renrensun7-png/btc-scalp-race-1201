@@ -1,36 +1,22 @@
-"""BTC scalp race bot (make.fun btc-race-4h-20261201-1000).
+"""BTC scalp grid bot for make.fun btc-race-4h-20261201-1000.
 
-Strategy: a core long position plus a mean-reversion grid sleeve, built for
-the race's own rules (agent-fun/bars-replay/v1, 1-minute cbBTC bars, orders
-fill at the next bar's open, 4 bps fee + 2 bps slippage + pool impact,
-$1,000 paper, long only, at least 20 trades of $100+ and max drawdown 25%
-on the 4-hour race window, dev-window net PnL above $0 to qualify).
+The idea, in one paragraph: buy the whole $1,000 cash on the first bar and
+hold it. One-minute BTC is close to a random walk with a small upward drift,
+so the core rides the drift instead of churning on noise, and a full-size
+round trip costs about 26 bps, so trading often mostly pays fees. Around
+that core, run a ladder that walks with the market: the rung is the last
+grid trade's own fill price, and a rung is 20 bps. When the close climbs
+20 bps above the last grid trade, sell one $100 slice; when it falls 20
+bps below it, buy one slice back for $100 of cash. At most two slices sit
+out in either direction. A slice sold is $100 of BTC at the latest close;
+a slice bought back costs $100 of cash, so a buy-back only goes out when
+the cash is actually there. Late in the window (bars
+150-239) a guard flips one slice every two bars until 22 fills are on the
+books, so the 20-trade bar is met even on a quiet window.
 
-  - Core: buy 100% of cash on the first bar and hold it. One-minute bars of
-    BTC are close to a random walk with tiny drift, so no 1-minute signal
-    earns its round-trip cost on its own; the core simply rides the drift
-    instead of churning on noise. This round's dev window rises +290 bps
-    start to end (vs +104 bps last round) with 7.5 bps 1-minute stdev, so
-    full exposure was re-tested and kept: a parameter sweep over core
-    70/80/90/100, grid 6..20 bps and band 2..4 put core 100 / grid 20 /
-    band 2 first on dev PnL (+$20.36) while every candidate cleared the
-    trade bar in all 41 sliding 240-bar windows.
-  - Grid sleeve: sells $100 slices on a 20 bps price grid — sell a slice
-    20 bps above the last grid trade, buy it back 20 bps below — with at
-    most 2 slices out in either direction, so the sleeve banks the
-    back-and-forth while the core stays put. A $100 round trip costs about
-    13 bps (4 fee + 2 slippage + ~1 impact each way), so the 20 bps step
-    clears it with margin per leg.
-  - Trade-count guard: the race window is 240 bars and the bar counts
-    20 filled trades. From bar 150, if fewer than 22 trades have filled,
-    the bot flips a $100 slice every 2 bars until the count reaches 22,
-    so a quiet or one-way window still clears the bar. The guard only
-    runs in bars 150..239, so on the 1,440-bar dev window it can fire at
-    most a few times and costs almost nothing there.
-
-All decisions are pure functions of the bars and fills seen so far: no
-clock, no network, no randomness, no files. The same bars always give the
-same orders. Amounts are integers in quote units (1 USDC = 1,000,000).
+Everything here is deterministic: no clock, no network, no randomness, no
+environment. The only inputs are the bars the harness sends, and the only
+state is the few numbers below, so two runs on the same data answer alike.
 """
 
 import os
@@ -40,116 +26,152 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-# Grid step in basis points: sell a slice G bps above the level, buy one
-# back G bps below it. A $100 round trip costs about 13 bps (4 fee + 2
-# slippage + ~1 impact each way), so G must clear half of that per leg.
-GRID_BPS = 20
-# Size of one grid slice, in quote units ($100 = the minimum buy notional).
-SLICE = 100_000_000
-# Core position: share of starting cash bought on the first bar.
-CORE_PCT = 100
-# Grid band: at most this many slices out in either direction.
-MAX_OUT = 2
-# Trade-count guard (race window = 240 bars, bar needs 20 filled trades).
-GUARD_FROM = 150
-GUARD_UNTIL = 240
-GUARD_GAP = 2
-GUARD_TARGET = 22
-# Slippage cap on every order, 1% past the close it was decided on.
-MAX_SLIPPAGE_BPS = 100
-
-closes = []
-level = None
-entered = False
-sold = 0
-bought = 0
-fills_seen = 0
-last_trade_bar = -100
+SLICE = 100_000_000           # $100, in quote units (USDC has 6 decimals)
+GRID_BPS = 20                 # one ladder rung, in basis points
+BAND = 2                      # at most this many slices sold at once
+MAX_SLIPPAGE_BPS = 200        # a fill may sit this far from the last close
+GUARD_FIRST = 150             # guard window, in bars of the scored window
+GUARD_LAST = 239
+GUARD_EVERY = 2               # flip one slice every two bars while guarding
+GUARD_TRADES = 22             # stop flipping once this many fills are booked
 
 
-def slice_qty(state, close):
-    """Smallest qty worth at least $100 at this close (ceil, not floor: a
-    floored qty is worth just under $100 and the engine rejects it)."""
-    held = state.positions.get(SYMBOL)
-    qty = held.qty if held is not None else 0
-    q = (SLICE * 10**7 + close - 1) // close
-    return min(qty, q)
+class GridBot:
+    """The whole strategy as plain numbers: nothing here reads the outside."""
 
+    def __init__(self):
+        self.core_order = None   # client id of the core buy, while unanswered
+        self.core_done = False   # the core buy has filled
+        self.ref = None          # last grid trade's fill price, the rung
+        self.level = 0           # slices sold net (-BAND..BAND)
+        self.fills = 0           # filled orders so far, flatten closes excluded
+        self.seq_no = 0          # client ids handed out
 
-def on_batch(state, batch):
-    global level, entered, sold, bought, fills_seen, last_trade_bar
-    for fill in batch.get("fills", []):
-        if fill.get("status") == "filled" and fill.get("symbol") == SYMBOL:
-            fills_seen += 1
-            last_trade_bar = state.seq
-    bar = None
-    for b in batch.get("bars", []):
-        if b.get("symbol") == SYMBOL:
-            bar = b
-            break
-    if bar is None:
+    def _next_id(self):
+        self.seq_no += 1
+        return "g%d" % self.seq_no
+
+    def _buy(self, notional):
+        return {"side": "buy", "symbol": SYMBOL,
+                "notional_quote_units": notional,
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                "client_id": self._next_id()}
+
+    def _sell(self, qty):
+        return {"side": "sell", "symbol": SYMBOL,
+                "qty": qty,
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                "client_id": self._next_id()}
+
+    def _slice_qty(self, state, price):
+        """How much BTC $100 buys at `price`, rounded up so its value at that
+        price is at least $100 (a smaller partial sell would be refused)."""
+        sym = state.symbols[SYMBOL]
+        quote_scale = state.hello["capital"]["quote_scale"]
+        num = SLICE * 10 ** (sym["qty_scale"] + sym["price_scale"])
+        den = price * 10 ** quote_scale
+        qty = (num + den - 1) // den
+        for _ in range(4):
+            if state.value(SYMBOL, qty, price) >= SLICE:
+                return qty
+            qty += 1
+        return qty
+
+    def _sell_for(self, state, price):
+        """One $100 slice sold at `price`, or None when there is nothing
+        sellable (no position, or the slice would be smaller than $100)."""
+        held = state.positions.get(SYMBOL)
+        if held is None or held.qty <= 0:
+            return None
+        qty = self._slice_qty(state, price)
+        if qty > held.qty:
+            qty = held.qty
+        if qty <= 0:
+            return None
+        if qty < held.qty and state.value(SYMBOL, qty, price) < SLICE:
+            return None
+        return self._sell(qty)
+
+    def _can_buy_back(self, state):
+        """A $100 buy-back is affordable and fits the weight cap."""
+        if state.cash < SLICE:
+            return False
+        held = state.positions.get(SYMBOL)
+        held_value = state.value(SYMBOL, held.qty) if held else 0
+        return held_value + SLICE <= state.equity
+
+    def _apply_fills(self, batch):
+        """Fold the previous batch's fills in: count them, settle the core,
+        and move the ladder level only on fills that actually landed."""
+        for fill in batch.get("fills", []):
+            cid = fill.get("client_id")
+            if fill.get("status") == "filled":
+                if str(cid).startswith("_flatten_"):
+                    continue
+                self.fills += 1
+                price = int(fill.get("price") or 0)
+                if cid == self.core_order:
+                    self.core_order = None
+                    self.core_done = True
+                    if price > 0:
+                        self.ref = price
+                elif fill.get("side") == "sell":
+                    self.level = min(BAND, self.level + 1)
+                    if price > 0:
+                        self.ref = price
+                elif fill.get("side") == "buy":
+                    self.level = max(-BAND, self.level - 1)
+                    if price > 0:
+                        self.ref = price
+            elif cid == self.core_order:
+                # Rejected: the core goes out again on this batch.
+                self.core_order = None
+
+    def on_batch(self, state, batch):
+        self._apply_fills(batch)
+        if state.warming_up:
+            return []
+        bar = state.seq - state.warmup_bars
+        if not self.core_done and self.core_order is None and state.cash > 0:
+            order = self._buy(state.cash)
+            self.core_order = order["client_id"]
+            return [order]
+        if not self.core_done:
+            return []
+        if self.ref is None:
+            close = state.close(SYMBOL)
+            if close:
+                self.ref = close
+            return []
+        close = state.close(SYMBOL)
+        if close is None:
+            return []
+        # A rung is 20 bps from the last grid trade's fill price: up a
+        # rung, sell one slice; down a rung, buy one back.
+        up = (close - self.ref) * 10000 >= self.ref * GRID_BPS
+        down = (self.ref - close) * 10000 >= self.ref * GRID_BPS
+        # Late-window guard: flip one slice every other bar until the
+        # trade count is safe, so the 20-trade bar holds on any window.
+        if GUARD_FIRST <= bar <= GUARD_LAST and self.fills < GUARD_TRADES and bar % GUARD_EVERY == 0:
+            if self.level > 0 and self._can_buy_back(state):
+                return [self._buy(SLICE)]
+            if self.level < BAND:
+                order = self._sell_for(state, close)
+                return [order] if order else []
+            return []
+        if up and self.level < BAND:
+            order = self._sell_for(state, close)
+            return [order] if order else []
+        if down and self.level > -BAND and self._can_buy_back(state):
+            return [self._buy(SLICE)]
         return []
-    close = int(bar["c"])
-    closes.append(close)
-    held = state.positions.get(SYMBOL)
-    qty = held.qty if held is not None else 0
-
-    if not entered:
-        if qty == 0 and fills_seen == 0:
-            # No position and nothing ever filled: (re)send the core entry.
-            # The first send fills at the next bar's open; if it were ever
-            # rejected, this resends it instead of leaving the bot in cash.
-            level = close
-            last_trade_bar = state.seq
-            return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": state.cash * CORE_PCT // 100,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-        entered = True
-    if level is None:
-        level = close
-        return []
-
-    order = None
-    if close >= level * (10000 + GRID_BPS) // 10000 and sold < MAX_OUT and qty > 0:
-        q = slice_qty(state, close)
-        if q == qty or q * close // 10**7 >= SLICE:
-            sold += 1
-            bought = max(0, bought - 1)
-            level = close
-            order = {"side": "sell", "symbol": SYMBOL, "qty": q,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}
-    elif close <= level * (10000 - GRID_BPS) // 10000 and bought < MAX_OUT \
-            and state.cash >= SLICE:
-        bought += 1
-        sold = max(0, sold - 1)
-        level = close
-        order = {"side": "buy", "symbol": SYMBOL,
-                 "notional_quote_units": min(SLICE, state.cash),
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS}
-
-    if order is None and GUARD_FROM <= state.seq < GUARD_UNTIL \
-            and fills_seen < GUARD_TARGET \
-            and state.seq - last_trade_bar >= GUARD_GAP:
-        if state.cash >= SLICE:
-            bought = min(MAX_OUT, bought + 1)
-            sold = max(0, sold - 1)
-            level = close
-            order = {"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": SLICE,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}
-        elif qty > 0:
-            q = slice_qty(state, close)
-            if q == qty or q * close // 10**7 >= SLICE:
-                sold = min(MAX_OUT, sold + 1)
-                bought = max(0, bought - 1)
-                level = close
-                order = {"side": "sell", "symbol": SYMBOL, "qty": q,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}
-
-    if order is not None:
-        last_trade_bar = state.seq
-        return [order]
-    return []
 
 
-makefun_bars.run(on_batch)
+_BOT = GridBot()
+
+
+def _on_batch(state, batch):
+    return _BOT.on_batch(state, batch)
+
+
+makefun_bars.run(_on_batch)
